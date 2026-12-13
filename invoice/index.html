@@ -57,40 +57,83 @@ const isLocal = location.hostname === 'localhost' || location.hostname === '127.
 // (invoiceSetup) or handed over as a #api=<origin> link, and lives only in this
 // device's localStorage. Unlinked = the page SAYS so; it never fetches, because
 // a relative fetch would quietly hit the github.io origin and 404 forever.
-const API_BASE = (() => {
-  const m = location.hash.match(/^#api=(.+)$/);
-  if (m) {
-    const v = decodeURIComponent(m[1]).trim().replace(/\/$/, '');
-    if (/^https?:\/\//.test(v)) {
-      localStorage.setItem('invoiceRunnerAPI', v);
-      history.replaceState(null, '', location.pathname + location.search);
-      return v;
-    }
-  }
-  return localStorage.getItem('invoiceRunnerAPI') || (isLocal ? 'http://localhost:8420' : '');
-})();
+// SECURITY (2026-12-13, Bryan: "Let's fix the key"). The page used to take any
+// address from a #api= link, save it, and send the Mission Control token there:
+// one crafted link could steal the token. Now the token goes ONLY to Mission
+// Control's own address. No address is ever taken from a link, the token never
+// goes in a URL (only the Authorization header), and a saved address that is not
+// Mission Control's is thrown away together with the token.
+// The tailnet address is matched by its SHA-256, so the private host name still
+// stays out of this public source (card #178).
+const MC_LOCAL = ['http://localhost:8420', 'http://127.0.0.1:8420'];
+const MC_HASHES = ['098e59d4a8d0b7e2df949d3df16726bbac1281ca296c4f8d391c1115dad9a386'];   // sha256 of Mission Control's tailnet origin
+async function sha256hex(t) {
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(t));
+  return [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+function cleanOrigin(v) {
+  try {
+    const u = new URL(String(v).trim());
+    if (u.username || u.password || (u.pathname !== '/' && u.pathname !== '') || u.search || u.hash) return '';
+    return u.origin;
+  } catch (e) { return ''; }
+}
+async function isMissionControl(v) {
+  const o = cleanOrigin(v);
+  if (!o) return false;
+  if (MC_LOCAL.includes(o)) return true;
+  return o.startsWith('https://') && MC_HASHES.includes(await sha256hex(o));
+}
 
-// Mission Control requires a token for Tailscale-proxied requests (direct loopback
-// is exempt). Entered once via setup, stored in localStorage, never hardcoded here
-// (this is a PUBLIC page). Sent as a Bearer header on every API call.
-const MC_TOKEN = localStorage.getItem('invoiceRunnerToken') || '';
+// An old-style #api= link is ignored and wiped from the address bar.
+if (/^#api=/.test(location.hash)) history.replaceState(null, '', location.pathname + location.search);
+
+let API_BASE = '';
+let MC_TOKEN = '';
+let blockedOld = false;
+async function loadConnection() {
+  let saved = '', tok = '';
+  try { saved = localStorage.getItem('invoiceRunnerAPI') || ''; tok = localStorage.getItem('invoiceRunnerToken') || ''; } catch (e) {}
+  if (!saved && isLocal) saved = 'http://localhost:8420';
+  if (saved && await isMissionControl(saved)) {
+    API_BASE = cleanOrigin(saved);
+    MC_TOKEN = tok;
+  } else if (saved || tok) {
+    // A saved address that is not Mission Control's (e.g. left by an old #api=
+    // link): forget the address AND the token, which may have been sent there.
+    try { localStorage.removeItem('invoiceRunnerAPI'); localStorage.removeItem('invoiceRunnerToken'); } catch (e) {}
+    blockedOld = !!saved;
+  }
+}
+
+// Sent as a Bearer header only, and only after the address passed the check.
 function authHeaders(extra) {
   const h = Object.assign({}, extra || {});
   if (MC_TOKEN) h['Authorization'] = 'Bearer ' + MC_TOKEN;
   return h;
 }
-function invoiceSetup() {
-  const api = prompt('Mission Control URL:', API_BASE || 'https://your-mac.tailxxxx.ts.net');
+async function mcFetch(path, opts) {
+  if (!API_BASE || !(await isMissionControl(API_BASE))) throw new Error('not Mission Control');
+  return fetch(API_BASE + path, Object.assign({}, opts || {}, {headers: authHeaders((opts || {}).headers)}));
+}
+async function invoiceSetup() {
+  const api = prompt('Mission Control address:', API_BASE || '');
   if (api === null) return;
+  if (!(await isMissionControl(api))) {
+    alert('That is not your Mission Control address, so nothing was saved and no token was sent.');
+    return;
+  }
   const tok = prompt('Mission Control access token:', '');
   if (tok === null) return;
-  localStorage.setItem('invoiceRunnerAPI', api.trim().replace(/\/$/, ''));
-  localStorage.setItem('invoiceRunnerToken', tok.trim());
+  try {
+    localStorage.setItem('invoiceRunnerAPI', cleanOrigin(api));
+    localStorage.setItem('invoiceRunnerToken', tok.trim());
+  } catch (e) {}
   location.reload();
 }
 window.invoiceSetup = invoiceSetup;
 
-const APP_VERSION = 'v3';
+const APP_VERSION = 'v4';
 function gmailAppLink(url) {
   if (/Android/i.test(navigator.userAgent)) {
     return `intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=com.google.android.gm;S.browser_fallback_url=${encodeURIComponent(url)};end`;
@@ -105,12 +148,11 @@ async function fetchLoads() {
   if (!API_BASE) {
     setStatus(false);
     document.getElementById('loads').innerHTML =
-      `<div class="empty">Not connected<br><small>Tap Setup and enter your Mission Control URL and token.</small></div>`;
-    console.error('invoice: no API base linked — set one via invoiceSetup() or a #api=<origin> link');
+      `<div class="empty">Not connected<br><small>${blockedOld ? 'A saved address was not your Mission Control, so it and the token were cleared. ' : ''}Enter your Mission Control address and token.</small><br><button class="btn-draft" onclick="invoiceSetup()">Setup</button></div>`;
     return;
   }
   try {
-    const r = await fetch(`${API_BASE}/api/loads/recent`, {cache:'no-cache', headers: authHeaders()});
+    const r = await mcFetch('/api/loads/recent', {cache:'no-cache'});
     if (!r.ok) throw new Error(`${r.status}`);
     const data = await r.json();
     loads = data.loads || [];
@@ -172,7 +214,7 @@ async function draft(i) {
   render();
 
   try {
-    const r = await fetch(`${API_BASE}/api/scripts/run/draft-email-load?row=${encodeURIComponent(load.load_number)}`, {method:'POST', headers: authHeaders()});
+    const r = await mcFetch(`/api/scripts/run/draft-email-load?row=${encodeURIComponent(load.load_number)}`, {method:'POST'});
     if (!r.ok) throw new Error(`${r.status}`);
     const data = await r.json();
     if (data.error) throw new Error(data.error);
@@ -187,7 +229,7 @@ function pollJob(i, jobId) {
   if (polling[i]) clearInterval(polling[i]);
   polling[i] = setInterval(async () => {
     try {
-      const r = await fetch(`${API_BASE}/api/scripts/job/${jobId}`, {headers: authHeaders()});
+      const r = await mcFetch(`/api/scripts/job/${encodeURIComponent(jobId)}`);
       const data = await r.json();
       if (data.status === 'done') {
         clearInterval(polling[i]);
@@ -220,13 +262,8 @@ document.addEventListener('touchend', e => {
 });
 
 document.getElementById('version').textContent = APP_VERSION;
-// An #api= link tapped while the app is ALREADY open is a same-document fragment
-// change — the boot above never re-runs, so the link would silently do nothing and
-// look like a broken link. Reload so the same boot path handles it (the pattern the
-// scanner already uses). Caught by drilling the link on a live page, not by reading.
-window.addEventListener('hashchange', () => { if (/^#api=/.test(location.hash)) location.reload(); });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
-fetchLoads();
+loadConnection().then(fetchLoads);
 </script>
 </body>
 </html>
